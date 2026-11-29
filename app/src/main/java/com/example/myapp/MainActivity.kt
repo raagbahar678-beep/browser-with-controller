@@ -387,10 +387,17 @@ class MainActivity : Activity() {
         if (i == null) return
         if (i.getBooleanExtra("ap_run", false)) {
             i.removeExtra("ap_run")
-            val nums = parseNums(i.getStringExtra("ap_nums") ?: "")
-            val f = i.getStringExtra("ap_folder")
-            if (f != null && nums.isNotEmpty()) {
-                remoteRun(f, i.getStringExtra("ap_txt"), nums, i.getIntExtra("ap_gap", 5), i.getBooleanExtra("ap_autosend", true))
+            val uris = i.getStringArrayListExtra("ap_uris") ?: ArrayList<String>()
+            val names = i.getStringArrayListExtra("ap_names") ?: ArrayList<String>()
+            val mimes = i.getStringArrayListExtra("ap_mimes") ?: ArrayList<String>()
+            val q = ArrayList<Pic>()
+            for (k in 0 until uris.size) {
+                if (k < names.size && k < mimes.size) q.add(Pic(Uri.parse(uris[k]), names[k], mimes[k]))
+            }
+            val tx = i.getStringExtra("ap_txt")
+            if (tx != null) q.add(Pic(Uri.parse(tx), i.getStringExtra("ap_txtname") ?: "prompt.txt", "text/plain"))
+            if (q.isNotEmpty()) {
+                remoteRun(q, i.getIntExtra("ap_gap", 5), i.getBooleanExtra("ap_autosend", true))
             }
             return
         }
@@ -1280,23 +1287,23 @@ class MainActivity : Activity() {
         }
         val turn = (BuildConfig.COPY_ID.toIntOrNull() ?: 1) - 1
         val startWait = (if (turn < 0) 0 else turn) * browserGapSeconds() * 1000L
-        runAuto(w, folderStr, prefs.getString("ap_txt", null), nums, gapSeconds(), autoSendOn(), startWait, false)
+        runAuto(w, folderStr, prefs.getString("ap_txt", null), nums, gapSeconds(), autoSendOn(), startWait, false, null)
     }
 
     // Called when the Controller app opens this browser.
-    private fun remoteRun(folderStr: String, txtStr: String?, nums: List<Int>, gap: Int, autoSend: Boolean) {
+    private fun remoteRun(queue: ArrayList<Pic>, gap: Int, autoSend: Boolean) {
         if (apRunning) {
             toast("Already running")
             return
         }
         val w = curTab()?.web
         if (w == null) return
-        runAuto(w, folderStr, txtStr, nums, gap, autoSend, 0L, true)
+        runAuto(w, null, null, ArrayList<Int>(), gap, autoSend, 0L, true, queue)
     }
 
     private fun runAuto(
-        w: WebView, folderStr: String, txtStr: String?, nums: List<Int>,
-        gap: Int, autoSend: Boolean, startWait: Long, loadClaude: Boolean
+        w: WebView, folderStr: String?, txtStr: String?, nums: List<Int>,
+        gap: Int, autoSend: Boolean, startWait: Long, loadClaude: Boolean, preset: ArrayList<Pic>?
     ) {
         apRunning = true
         apCancel = false
@@ -1325,19 +1332,23 @@ class MainActivity : Activity() {
                     sleepMs(startWait)
                 }
                 if (ready) {
-                    val found = scanFolder(Uri.parse(folderStr))
                     val queue = ArrayList<Pic>()
-                    val missing = ArrayList<Int>()
-                    for (n in nums) {
-                        val p = found[n]
-                        if (p != null) queue.add(p) else missing.add(n)
-                    }
-                    if (txtStr != null) {
-                        val u = Uri.parse(txtStr)
-                        queue.add(Pic(u, queryName(u) ?: "prompt.txt", "text/plain"))
-                    }
-                    if (missing.isNotEmpty()) {
-                        ui.post { toast("Not found in folder: " + missing.joinToString(" ")) }
+                    if (preset != null) {
+                        queue.addAll(preset)
+                    } else if (folderStr != null) {
+                        val found = scanFolder(Uri.parse(folderStr))
+                        val missing = ArrayList<Int>()
+                        for (n in nums) {
+                            val p = found[n]
+                            if (p != null) queue.add(p) else missing.add(n)
+                        }
+                        if (txtStr != null) {
+                            val u = Uri.parse(txtStr)
+                            queue.add(Pic(u, queryName(u) ?: "prompt.txt", "text/plain"))
+                        }
+                        if (missing.isNotEmpty()) {
+                            ui.post { toast("Not found in folder: " + missing.joinToString(" ")) }
+                        }
                     }
                     if (queue.isEmpty()) {
                         ui.post { toast("Nothing to paste") }
