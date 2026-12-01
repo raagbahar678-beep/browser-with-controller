@@ -1,6 +1,8 @@
 package com.example.controller
 
 import android.app.Activity
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
@@ -18,6 +20,10 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStreamWriter
+import java.util.Locale
 import java.util.TreeMap
 
 class MainActivity : Activity() {
@@ -36,6 +42,7 @@ class MainActivity : Activity() {
     private lateinit var pasteBox: EditText
     private lateinit var onlyBox: EditText
     private lateinit var sendChk: CheckBox
+    @Volatile private var saving = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -112,7 +119,7 @@ class MainActivity : Activity() {
             startActivityForResult(i, REQ_FOLDER)
         }, LinearLayout.LayoutParams(MATCH, WRAP))
 
-        box.addView(btn("3. Choose txt file (optional)") {
+        box.addView(btn("3. Choose txt file (optional, any size)") {
             saveInputs()
             val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
             i.addCategory(Intent.CATEGORY_OPENABLE)
@@ -121,8 +128,16 @@ class MainActivity : Activity() {
             startActivityForResult(i, REQ_TXT)
         }, LinearLayout.LayoutParams(MATCH, WRAP))
 
-        box.addView(btn("Remove txt file") {
+        box.addView(btn("3b. Paste text from clipboard") {
+            pasteFromClipboard()
+        }, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        box.addView(btn("Remove txt / pasted text") {
             prefs.edit().remove("txt").apply()
+            try {
+                TextProvider.file(this).delete()
+            } catch (e: Exception) {
+            }
             refresh()
         }, LinearLayout.LayoutParams(MATCH, WRAP))
 
@@ -165,6 +180,66 @@ class MainActivity : Activity() {
             .putString("only", onlyBox.text.toString().trim())
             .putBoolean("autosend", sendChk.isChecked)
             .apply()
+    }
+
+    // Takes the text from the clipboard and writes it to a file on a background thread.
+    // The text is never put into an on-screen text box, so even a huge text cannot freeze the app.
+    private fun pasteFromClipboard() {
+        if (saving) {
+            toast("Still saving, wait a moment")
+            return
+        }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = try {
+            cm.primaryClip
+        } catch (e: Exception) {
+            null
+        }
+        if (clip == null || clip.itemCount == 0) {
+            toast("Clipboard is empty. Copy your text first, then tap this button.")
+            return
+        }
+        saving = true
+        info.text = "Saving pasted text, please wait..."
+        val appCtx = applicationContext
+        Thread {
+            var chars = 0L
+            var err: String? = null
+            try {
+                val text = clip.getItemAt(0).coerceToText(appCtx)
+                if (text == null || text.isEmpty()) {
+                    err = "the clipboard has no text"
+                } else {
+                    val s = text.toString()
+                    val dest = TextProvider.file(appCtx)
+                    val tmp = File(dest.parentFile, "pasted.tmp")
+                    OutputStreamWriter(FileOutputStream(tmp), Charsets.UTF_8).use { w ->
+                        var i = 0
+                        while (i < s.length) {
+                            val e = minOf(i + 65536, s.length)
+                            w.write(s, i, e - i)
+                            i = e
+                        }
+                    }
+                    if (!tmp.renameTo(dest)) {
+                        throw Exception("could not replace the old pasted file")
+                    }
+                    chars = s.length.toLong()
+                }
+            } catch (e: Throwable) {
+                err = e.message ?: "unknown error"
+            }
+            runOnUiThread {
+                saving = false
+                if (err != null) {
+                    toast("Could not save pasted text: " + err)
+                } else {
+                    prefs.edit().putString("txt", TextProvider.URI).apply()
+                    toast("Saved " + chars + " characters")
+                }
+                refresh()
+            }
+        }.start()
     }
 
     @Deprecated("Deprecated in Java")
@@ -217,6 +292,28 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun niceSize(b: Long): String {
+        return if (b < 1024L) {
+            b.toString() + " bytes"
+        } else if (b < 1048576L) {
+            String.format(Locale.US, "%.1f KB", b / 1024.0)
+        } else {
+            String.format(Locale.US, "%.1f MB", b / 1048576.0)
+        }
+    }
+
+    private fun preview(f: File): String {
+        return try {
+            f.reader(Charsets.UTF_8).use { r ->
+                val b = CharArray(60)
+                val n = r.read(b)
+                if (n <= 0) "" else String(b, 0, n).replace('\n', ' ').replace('\r', ' ')
+            }
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
     // Lines look like:  1,1 2 3 4     (browser, image numbers)
     private fun parseAssign(text: String): TreeMap<Int, String> {
         val out = TreeMap<Int, String>()
@@ -252,6 +349,7 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
+        if (saving) return
         val map = parseAssign(prefs.getString("assign_text", "") ?: "")
         val f = prefs.getString("folder", null)
         val t = prefs.getString("txt", null)
@@ -274,12 +372,29 @@ class MainActivity : Activity() {
             sb.append(")\n")
         }
         sb.append("Image folder: ").append(if (f == null) "NOT CHOSEN" else folderLabel(f)).append("\n")
-        sb.append("Txt file: ").append(if (t == null) "none" else (queryName(Uri.parse(t)) ?: "chosen"))
+        var txtLine = "none"
+        if (t != null) {
+            if (t == TextProvider.URI) {
+                val pf = TextProvider.file(this)
+                if (pf.exists()) {
+                    txtLine = "pasted text, " + niceSize(pf.length()) + "\n   starts: " + preview(pf)
+                } else {
+                    prefs.edit().remove("txt").apply()
+                }
+            } else {
+                txtLine = queryName(Uri.parse(t)) ?: "chosen"
+            }
+        }
+        sb.append("Txt: ").append(txtLine)
         info.text = sb.toString()
     }
 
     private fun start() {
         saveInputs()
+        if (saving) {
+            toast("Still saving the pasted text, wait a moment")
+            return
+        }
         val map = parseAssign(prefs.getString("assign_text", "") ?: "")
         if (map.isEmpty()) {
             toast("Load assignments.txt first")
