@@ -6,6 +6,9 @@ on:
 
 jobs:
   build:
+    # Browsers are built ONLY when you press "Run workflow" manually.
+    # A normal commit/push skips this job and builds just the controller.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
