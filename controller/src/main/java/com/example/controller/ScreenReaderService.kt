@@ -10,20 +10,26 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
+import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// Shows a floating SAVE button on top of the browser apps. One tap reads the text that the
-// browser page exposes to Android and saves the last reply to a txt file in the folder you chose.
+// Shows a floating SAVE button on top of the numbered browser apps.
+// Tap it -> type the txt file name -> Save. All Claude replies on the page are written to that file.
 class ScreenReaderService : AccessibilityService() {
 
     companion object {
@@ -43,7 +49,11 @@ class ScreenReaderService : AccessibilityService() {
     private lateinit var prefs: SharedPreferences
     private var wm: WindowManager? = null
     private var button: TextView? = null
+    private var panel: View? = null
     @Volatile private var busy = false
+    @Volatile private var captureThread: Thread? = null
+    @Volatile private var captured: ArrayList<Line>? = null
+    @Volatile private var captureError: String? = null
     private val uiWords = setOf("copy", "copied", "retry", "edit", "share", "download", "regenerate")
 
     private fun dp(v: Int): Int {
@@ -69,6 +79,12 @@ class ScreenReaderService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        try {
+            val p = panel
+            if (p != null) wm?.removeView(p)
+        } catch (e: Exception) {
+        }
+        panel = null
         try {
             val b = button
             if (b != null) wm?.removeView(b)
@@ -156,19 +172,142 @@ class ScreenReaderService : AccessibilityService() {
         if (b.visibility != want) b.visibility = want
     }
 
+    // Tap on SAVE: start reading the page right now (in the background), and ask for the file name.
     private fun capture() {
-        if (busy) return
+        if (busy || panel != null) return
         val root = rootInActiveWindow
         if (root == null) {
             toast("Cannot read the screen, try again")
             return
         }
         busy = true
-        button?.text = "..."
-        val mode = prefs.getInt("exp_mode", 0)
+        captured = null
+        captureError = null
+        val th = Thread {
+            try {
+                captured = collect(root)
+            } catch (e: Throwable) {
+                captureError = e.message ?: e.toString()
+            }
+        }
+        captureThread = th
+        th.start()
+        showPanel()
+    }
+
+    private fun showPanel() {
+        val w = wm
+        if (w == null) {
+            busy = false
+            return
+        }
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setBackgroundColor(Color.WHITE)
+        box.setPadding(dp(16), dp(14), dp(16), dp(14))
+
+        val title = TextView(this)
+        title.text = "Save all Claude replies to a txt file"
+        title.setTextColor(Color.BLACK)
+        title.textSize = 16f
+        box.addView(title, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val et = EditText(this)
+        et.setSingleLine(true)
+        et.hint = "txt file name"
+        et.setTextColor(Color.BLACK)
+        et.setHintTextColor(Color.GRAY)
+        et.setText(prefs.getString("exp_name", "claude_replies.txt") ?: "claude_replies.txt")
+        et.setSelectAllOnFocus(true)
+        box.addView(et, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        val cancel = Button(this)
+        cancel.text = "Cancel"
+        cancel.isAllCaps = false
+        cancel.setTextColor(Color.BLACK)
+        cancel.setBackgroundColor(0xFFBDBDBD.toInt())
+        val save = Button(this)
+        save.text = "Save"
+        save.isAllCaps = false
+        save.setTextColor(Color.WHITE)
+        save.setBackgroundColor(0xFF1565C0.toInt())
+        val rlp1 = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        rlp1.setMargins(dp(4), dp(10), dp(4), 0)
+        val rlp2 = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        rlp2.setMargins(dp(4), dp(10), dp(4), 0)
+        row.addView(cancel, rlp1)
+        row.addView(save, rlp2)
+        box.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val type = if (Settings.canDrawOverlays(this)) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        }
+        val lp = WindowManager.LayoutParams(
+            (resources.displayMetrics.widthPixels * 0.92f).toInt(),
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            type,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        lp.y = dp(90)
+        lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN or
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+
+        cancel.setOnClickListener {
+            closePanel()
+            busy = false
+        }
+        save.setOnClickListener {
+            val typed = et.text.toString().trim()
+            closePanel()
+            finishSave(typed)
+        }
+        try {
+            w.addView(box, lp)
+        } catch (e: Exception) {
+            busy = false
+            toast("Cannot show the name box: " + (e.message ?: ""))
+            return
+        }
+        panel = box
+        et.requestFocus()
+        handler.postDelayed({
+            try {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                imm.showSoftInput(et, InputMethodManager.SHOW_IMPLICIT)
+            } catch (e: Exception) {
+            }
+        }, 250)
+    }
+
+    private fun closePanel() {
+        val p = panel
+        if (p != null) {
+            try {
+                wm?.removeView(p)
+            } catch (e: Exception) {
+            }
+        }
+        panel = null
+        handler.postDelayed({ updateVisibility() }, 400)
+    }
+
+    // The name was typed: wait for the page reading to finish, cut out the replies and save.
+    private fun finishSave(typed: String) {
+        if (typed.isNotEmpty()) prefs.edit().putString("exp_name", typed).apply()
+        val mode = prefs.getInt("exp_mode2", 0)
+        val th = captureThread
         Thread {
             val msg: String = try {
-                val lines = collect(root)
+                th?.join(30000)
+                val err = captureError
+                if (err != null) throw Exception(err)
+                val lines = captured ?: throw Exception("the screen was not read in time, try again")
                 val res = buildText(lines, mode)
                 if (res.first.isBlank()) {
                     "Nothing readable found on this screen (lines seen: " + lines.size + ")"
@@ -180,10 +319,7 @@ class ScreenReaderService : AccessibilityService() {
             } catch (e: Throwable) {
                 "Save failed: " + (e.message ?: e.toString())
             }
-            handler.post {
-                busy = false
-                button?.text = "SAVE"
-            }
+            handler.post { busy = false }
             toast(msg)
         }.start()
     }
@@ -195,7 +331,7 @@ class ScreenReaderService : AccessibilityService() {
         stack.add(root)
         var count = 0
         val r = Rect()
-        while (stack.isNotEmpty() && count < 30000) {
+        while (stack.isNotEmpty() && count < 60000) {
             val n = stack.removeAt(stack.size - 1)
             count++
             if (n.isEditable) continue
@@ -226,10 +362,14 @@ class ScreenReaderService : AccessibilityService() {
             s.contains("good response") || s.contains("bad response")
     }
 
-    // mode 0 = last reply (found between the reply button rows), 1 = whole page, 2 = debug dump
-    private fun buildText(lines: List<Line>, mode: Int): Pair<String, String> {
-        if (mode == 2) return Pair(debugDump(lines), "debug dump")
-        if (mode == 1) return Pair(assemble(lines, 0, lines.size - 1), "whole page")
+    // The "Edit" button sits next to YOUR message, so Claude's reply starts after it.
+    private fun isEdit(l: Line): Boolean {
+        val s = l.text.trim().lowercase()
+        return (l.label || s.length <= 12) && s.startsWith("edit")
+    }
+
+    // Every reply is followed by a row of buttons (feedback, retry). Find those rows.
+    private fun findGroups(lines: List<Line>): ArrayList<IntArray> {
         val groups = ArrayList<IntArray>()
         var gs = -1
         var ge = -1
@@ -244,13 +384,45 @@ class ScreenReaderService : AccessibilityService() {
             }
         }
         if (gs >= 0) groups.add(intArrayOf(gs, ge))
+        return groups
+    }
+
+    private fun replyStart(lines: List<Line>, from: Int, to: Int): Int {
+        var start = from
+        var i = from
+        while (i <= to && i < lines.size) {
+            if (isEdit(lines[i])) start = i + 1
+            i++
+        }
+        return start
+    }
+
+    // mode 0 = ALL replies, 1 = last reply, 2 = whole page, 3 = debug dump
+    private fun buildText(lines: List<Line>, mode: Int): Pair<String, String> {
+        if (mode == 3) return Pair(debugDump(lines), "debug dump")
+        if (mode == 2) return Pair(assemble(lines, 0, lines.size - 1), "whole page")
+        val groups = findGroups(lines)
         if (groups.isEmpty()) {
             return Pair(assemble(lines, 0, lines.size - 1), "reply buttons not found, saved whole page")
         }
-        val last = groups[groups.size - 1]
-        val from = if (groups.size >= 2) groups[groups.size - 2][1] + 1 else 0
-        val to = last[0] - 1
-        return Pair(assemble(lines, from, to), "last reply")
+        if (mode == 1) {
+            val last = groups[groups.size - 1]
+            val from = if (groups.size >= 2) groups[groups.size - 2][1] + 1 else 0
+            val to = last[0] - 1
+            return Pair(assemble(lines, replyStart(lines, from, to), to), "last reply")
+        }
+        val sb = StringBuilder()
+        var count = 0
+        for (g in groups.indices) {
+            val from = if (g == 0) 0 else groups[g - 1][1] + 1
+            val to = groups[g][0] - 1
+            val txt = assemble(lines, replyStart(lines, from, to), to)
+            if (txt.isBlank()) continue
+            count++
+            if (sb.isNotEmpty()) sb.append("\n\n")
+            sb.append("------ Reply ").append(count).append(" ------\n").append(txt)
+        }
+        return Pair(sb.toString(), "" + count + " replies")
     }
 
     // Joins the pieces: pieces on the same row are glued together, new blocks go on new lines.
@@ -317,7 +489,7 @@ class ScreenReaderService : AccessibilityService() {
         return null
     }
 
-    // Saves into the folder chosen in Controller (button 6) with the name typed there.
+    // Saves into the folder chosen in Controller (button 6) with the name typed on the SAVE box.
     private fun saveText(text: String, note: String): String {
         val treeStr = prefs.getString("exp_tree", null)
             ?: throw Exception("choose the save folder in Controller first (button 6)")
