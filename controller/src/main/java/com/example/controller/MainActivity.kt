@@ -32,6 +32,9 @@ class MainActivity : Activity() {
         const val REQ_ASSIGN = 1
         const val REQ_FOLDER = 2
         const val REQ_TXT = 3
+        const val REQ_EXPORT_IN = 4
+        const val REQ_EXPORT_OUT = 5
+        const val REQ_SAVE_TREE = 6
         const val MATCH = -1
         const val WRAP = -2
     }
@@ -42,7 +45,13 @@ class MainActivity : Activity() {
     private lateinit var pasteBox: EditText
     private lateinit var onlyBox: EditText
     private lateinit var sendChk: CheckBox
+    private lateinit var onlyReplyChk: CheckBox
+    private lateinit var fileNameBox: EditText
+    private lateinit var appendChk: CheckBox
+    private lateinit var modeBtn: Button
     @Volatile private var saving = false
+    @Volatile private var exporting = false
+    private var pendingExportIn: Uri? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -169,6 +178,54 @@ class MainActivity : Activity() {
             stopService(Intent(this, RunService::class.java))
             toast("Stopped")
         }, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        box.addView(label("EXPORT CLAUDE CHATS TO A TXT FILE (uses the official claude.ai export file):"), LinearLayout.LayoutParams(MATCH, WRAP))
+        onlyReplyChk = CheckBox(this)
+        onlyReplyChk.text = "Save only Claude's replies (skip my messages)"
+        onlyReplyChk.isChecked = prefs.getBoolean("onlyreply", false)
+        box.addView(onlyReplyChk, LinearLayout.LayoutParams(MATCH, WRAP))
+        box.addView(btn("4. Export Claude chats to txt") { startExport() }, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        box.addView(label("SAVE THE CURRENT REPLY FROM A BROWSER SCREEN (one tap on the floating SAVE button):"), LinearLayout.LayoutParams(MATCH, WRAP))
+        box.addView(btn("5. Turn on 'Controller screen reader' (Accessibility)") {
+            toast("Find 'Controller screen reader' in the list and switch it ON")
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }, LinearLayout.LayoutParams(MATCH, WRAP))
+        box.addView(btn("6. Choose folder to save replies in") {
+            saveInputs()
+            val i = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+            i.addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            )
+            startActivityForResult(i, REQ_SAVE_TREE)
+        }, LinearLayout.LayoutParams(MATCH, WRAP))
+        box.addView(label("Name of the txt file:"), LinearLayout.LayoutParams(MATCH, WRAP))
+        fileNameBox = EditText(this)
+        fileNameBox.setText(prefs.getString("exp_name", "claude_replies.txt") ?: "claude_replies.txt")
+        fileNameBox.inputType = InputType.TYPE_CLASS_TEXT
+        box.addView(fileNameBox, LinearLayout.LayoutParams(MATCH, WRAP))
+        appendChk = CheckBox(this)
+        appendChk.text = "Add every reply to this same file (untick = new numbered file each time)"
+        appendChk.isChecked = prefs.getBoolean("exp_append", true)
+        box.addView(appendChk, LinearLayout.LayoutParams(MATCH, WRAP))
+        modeBtn = btn("") {
+            val nm = (prefs.getInt("exp_mode", 0) + 1) % 3
+            prefs.edit().putInt("exp_mode", nm).apply()
+            modeBtn.text = modeText()
+        }
+        modeBtn.text = modeText()
+        box.addView(modeBtn, LinearLayout.LayoutParams(MATCH, WRAP))
+    }
+
+    private fun modeText(): String {
+        val m = prefs.getInt("exp_mode", 0)
+        return "Capture mode: " + (if (m == 0) "last reply only (best guess)" else if (m == 1) "whole page text" else "debug dump (for fixing)")
+    }
+
+    private fun readerOn(): Boolean {
+        val s = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
+        return s.contains("ScreenReaderService")
     }
 
     private fun saveInputs() {
@@ -179,6 +236,9 @@ class MainActivity : Activity() {
             .putInt("pgap", if (p < 1) 1 else p)
             .putString("only", onlyBox.text.toString().trim())
             .putBoolean("autosend", sendChk.isChecked)
+            .putBoolean("onlyreply", onlyReplyChk.isChecked)
+            .putString("exp_name", fileNameBox.text.toString().trim())
+            .putBoolean("exp_append", appendChk.isChecked)
             .apply()
     }
 
@@ -270,8 +330,82 @@ class MainActivity : Activity() {
             } catch (e: Exception) {
             }
             prefs.edit().putString("txt", u.toString()).apply()
+        } else if (requestCode == REQ_SAVE_TREE) {
+            try {
+                contentResolver.takePersistableUriPermission(
+                    u, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            } catch (e: Exception) {
+            }
+            prefs.edit().putString("exp_tree", u.toString()).apply()
+        } else if (requestCode == REQ_EXPORT_IN) {
+            pendingExportIn = u
+            prefs.edit().putString("export_in", u.toString()).apply()
+            // Now ask where to save the txt and what to call it.
+            val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+            i.addCategory(Intent.CATEGORY_OPENABLE)
+            i.type = "text/plain"
+            i.putExtra(Intent.EXTRA_TITLE, "claude_chats.txt")
+            startActivityForResult(i, REQ_EXPORT_OUT)
+            return
+        } else if (requestCode == REQ_EXPORT_OUT) {
+            runExport(u)
+            return
         }
         refresh()
+    }
+
+    private fun startExport() {
+        if (exporting || saving) {
+            toast("Busy, wait a moment")
+            return
+        }
+        saveInputs()
+        toast("Choose the claude.ai export file (the .zip or conversations.json)")
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        i.addCategory(Intent.CATEGORY_OPENABLE)
+        i.type = "*/*"
+        startActivityForResult(i, REQ_EXPORT_IN)
+    }
+
+    // Runs on a background thread and streams the file, so a huge export cannot freeze the app.
+    private fun runExport(out: Uri) {
+        val saved = prefs.getString("export_in", null)
+        val inUri = pendingExportIn ?: (if (saved != null) Uri.parse(saved) else null)
+        if (inUri == null) {
+            toast("Choose the export file first")
+            return
+        }
+        if (exporting) return
+        exporting = true
+        val onlyReplies = onlyReplyChk.isChecked
+        info.text = "Exporting... starting"
+        val appCtx = applicationContext
+        Thread {
+            var result: ChatExporter.Result? = null
+            var err: String? = null
+            try {
+                result = ChatExporter.export(appCtx, inUri, out, onlyReplies) { msg ->
+                    runOnUiThread { if (exporting) info.text = msg }
+                }
+            } catch (e: Throwable) {
+                err = e.message ?: e.toString()
+            }
+            val res = result
+            val msgErr = err
+            runOnUiThread {
+                exporting = false
+                if (msgErr != null) {
+                    prefs.edit().putString("last_export", "FAILED - " + msgErr).apply()
+                    toast("Export failed: " + msgErr)
+                } else if (res != null) {
+                    val s = "" + res.chats + " chats, " + res.messages + " messages saved"
+                    prefs.edit().putString("last_export", s).apply()
+                    toast("Done: " + s)
+                }
+                refresh()
+            }
+        }.start()
     }
 
     private fun queryName(u: Uri): String? {
@@ -349,7 +483,7 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
-        if (saving) return
+        if (saving || exporting) return
         val map = parseAssign(prefs.getString("assign_text", "") ?: "")
         val f = prefs.getString("folder", null)
         val t = prefs.getString("txt", null)
@@ -386,6 +520,11 @@ class MainActivity : Activity() {
             }
         }
         sb.append("Txt: ").append(txtLine)
+        sb.append("\nScreen reader: ").append(if (readerOn()) "ON" else "OFF (tap button 5)")
+        val tr = prefs.getString("exp_tree", null)
+        sb.append("\nReply save folder: ").append(if (tr == null) "NOT CHOSEN (tap button 6)" else folderLabel(tr))
+        val le = prefs.getString("last_export", null)
+        if (le != null) sb.append("\nLast chat export: ").append(le)
         info.text = sb.toString()
     }
 
