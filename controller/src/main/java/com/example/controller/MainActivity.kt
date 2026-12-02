@@ -186,7 +186,7 @@ class MainActivity : Activity() {
         box.addView(onlyReplyChk, LinearLayout.LayoutParams(MATCH, WRAP))
         box.addView(btn("4. Export Claude chats to txt") { startExport() }, LinearLayout.LayoutParams(MATCH, WRAP))
 
-        box.addView(label("SAVE THE CURRENT REPLY FROM A BROWSER SCREEN (one tap on the floating SAVE button):"), LinearLayout.LayoutParams(MATCH, WRAP))
+        box.addView(label("SAVE CLAUDE REPLIES FROM A BROWSER SCREEN (tap the floating SAVE button inside the browser):"), LinearLayout.LayoutParams(MATCH, WRAP))
         box.addView(btn("5. Turn on 'Controller screen reader' (Accessibility)") {
             toast("Find 'Controller screen reader' in the list and switch it ON")
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -200,7 +200,7 @@ class MainActivity : Activity() {
             )
             startActivityForResult(i, REQ_SAVE_TREE)
         }, LinearLayout.LayoutParams(MATCH, WRAP))
-        box.addView(label("Name of the txt file:"), LinearLayout.LayoutParams(MATCH, WRAP))
+        box.addView(label("Default txt file name (you can also type the name each time on the SAVE button):"), LinearLayout.LayoutParams(MATCH, WRAP))
         fileNameBox = EditText(this)
         fileNameBox.setText(prefs.getString("exp_name", "claude_replies.txt") ?: "claude_replies.txt")
         fileNameBox.inputType = InputType.TYPE_CLASS_TEXT
@@ -210,8 +210,8 @@ class MainActivity : Activity() {
         appendChk.isChecked = prefs.getBoolean("exp_append", true)
         box.addView(appendChk, LinearLayout.LayoutParams(MATCH, WRAP))
         modeBtn = btn("") {
-            val nm = (prefs.getInt("exp_mode", 0) + 1) % 3
-            prefs.edit().putInt("exp_mode", nm).apply()
+            val nm = (prefs.getInt("exp_mode2", 0) + 1) % 4
+            prefs.edit().putInt("exp_mode2", nm).apply()
             modeBtn.text = modeText()
         }
         modeBtn.text = modeText()
@@ -219,8 +219,9 @@ class MainActivity : Activity() {
     }
 
     private fun modeText(): String {
-        val m = prefs.getInt("exp_mode", 0)
-        return "Capture mode: " + (if (m == 0) "last reply only (best guess)" else if (m == 1) "whole page text" else "debug dump (for fixing)")
+        val m = prefs.getInt("exp_mode2", 0)
+        val t = if (m == 0) "ALL replies, top to bottom (best guess)" else if (m == 1) "last reply only" else if (m == 2) "whole page text" else "debug dump (for fixing)"
+        return "Capture mode (tap to change): " + t
     }
 
     private fun readerOn(): Boolean {
